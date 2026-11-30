@@ -83,6 +83,8 @@ def test_config_to_dict_sections() -> None:
         "pool",
         "haos",
         "haos_rewards",
+        "controller",
+        "improvement",
         "seed",
         "output",
     }

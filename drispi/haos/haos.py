@@ -93,6 +93,14 @@ class HAOS:
         self._immediate_rewards: dict[int, float] = {}
         self._deferred_rewards: dict[int, dict[HAOSTag, float]] = {}
         self._pending_selections: dict[int, HAOSSelection] = {}
+        # Wheel-level record of every credit application, drained by the
+        # pipeline into ``haos_credit`` events. Observation only.
+        self._credit_trace: list[dict] = []
+
+    def drain_credit_events(self) -> list[dict]:
+        """Return and clear the credit events recorded since the last drain."""
+        events, self._credit_trace = self._credit_trace, []
+        return events
 
     def select(self, iteration: int, rng: random.Random) -> HAOSSelection:
         k_index, k = self.wheel_1_k.select(rng)
@@ -223,7 +231,9 @@ class HAOS:
             return None
         if iteration < self.config.haos_warmup:
             return None
-        self._credit_selection(selection, float(reward))
+        self._credit_selection(
+            selection, float(reward), credited_iteration=iteration, channel="bg"
+        )
         return iteration
 
     def decay_on_schedule(self, iteration: int, selection: HAOSSelection | None = None) -> None:
@@ -249,21 +259,66 @@ class HAOS:
             current_tag = sel.to_tag(iteration)
             current_deferred = float(deferred_map.pop(current_tag, 0.0))
             if current_deferred:
-                self._credit_selection(sel, current_deferred)
+                self._credit_selection(
+                    sel, current_deferred, credited_iteration=iteration, channel="deferred"
+                )
         for tag, reward in deferred_map.items():
             self._update_by_tag_all_levels(tag, float(reward))
 
         self._decay_all_wheels()
 
-    def _credit_selection(self, selection: HAOSSelection, reward: float) -> None:
-        self.wheel_1_k.update(selection.k_index, reward)
-        self.wheel_2_lambda.update(selection.lambda_index, reward)
-        self.wheel_3_paradigm.update(selection.paradigm_index, reward)
+    def _credit_wheel(
+        self, name: str, wheel: RouletteWheel, index: int, reward: float
+    ) -> dict:
+        before = wheel.raw_weights()[index]
+        wheel.update(index, reward)
+        after = wheel.raw_weights()[index]
+        return {
+            "wheel": name,
+            "arm": wheel.choices[index],
+            "arm_index": index,
+            "credit": float(reward),
+            "weight_before": before,
+            "weight_after": after,
+            "clipped": bool(before + reward < wheel.starting_weight),
+        }
+
+    def _credit_selection(
+        self,
+        selection: HAOSSelection,
+        reward: float,
+        *,
+        credited_iteration: int | None = None,
+        channel: str = "immediate",
+    ) -> None:
+        per_wheel = [
+            self._credit_wheel("k", self.wheel_1_k, selection.k_index, reward),
+            self._credit_wheel("lambda", self.wheel_2_lambda, selection.lambda_index, reward),
+            self._credit_wheel("paradigm", self.wheel_3_paradigm, selection.paradigm_index, reward),
+        ]
         if selection.paradigm == "vertex":
-            self.wheel_4a_vertex_method.update(selection.method_index, reward)
+            per_wheel.append(
+                self._credit_wheel(
+                    "method", self.wheel_4a_vertex_method, selection.method_index, reward
+                )
+            )
         else:
-            self.wheel_4b_route_method.update(selection.method_index, reward)
-        self.wheel_5_solver.update(selection.solver_index, reward)
+            per_wheel.append(
+                self._credit_wheel(
+                    "method", self.wheel_4b_route_method, selection.method_index, reward
+                )
+            )
+        per_wheel.append(
+            self._credit_wheel("solver", self.wheel_5_solver, selection.solver_index, reward)
+        )
+        self._credit_trace.append(
+            {
+                "credited_iteration": credited_iteration,
+                "channel": channel,
+                "reward": float(reward),
+                "per_wheel": per_wheel,
+            }
+        )
 
     def _decay_all_wheels(self) -> None:
         decay = self.config.decay
@@ -295,7 +350,9 @@ class HAOS:
         if iteration < self.config.haos_warmup:
             return 0.0
         if reward:
-            self._credit_selection(selection, reward)
+            self._credit_selection(
+                selection, reward, credited_iteration=iteration, channel="dr"
+            )
         return reward
 
     def update_deferred(
@@ -324,37 +381,32 @@ class HAOS:
             return None
 
     def _update_by_tag_all_levels(self, tag: HAOSTag, reward: float) -> None:
-        k_index = self._try_reverse_index(self.wheel_1_k, tag.k, "level_1_k")
-        if k_index is not None:
-            self.wheel_1_k.update(k_index, reward)
+        per_wheel: list[dict] = []
 
-        lambda_index = self._try_reverse_index(
-            self.wheel_2_lambda, tag.lambda_demand, "level_2_lambda_demand"
-        )
-        if lambda_index is not None:
-            self.wheel_2_lambda.update(lambda_index, reward)
+        def credit(name: str, wheel: RouletteWheel, value: object, level: str) -> None:
+            index = self._try_reverse_index(wheel, value, level)
+            if index is not None:
+                per_wheel.append(self._credit_wheel(name, wheel, index, reward))
 
-        paradigm_index = self._try_reverse_index(
-            self.wheel_3_paradigm, tag.paradigm, "level_3_paradigm"
-        )
-        if paradigm_index is not None:
-            self.wheel_3_paradigm.update(paradigm_index, reward)
-
+        credit("k", self.wheel_1_k, tag.k, "level_1_k")
+        credit("lambda", self.wheel_2_lambda, tag.lambda_demand, "level_2_lambda_demand")
+        credit("paradigm", self.wheel_3_paradigm, tag.paradigm, "level_3_paradigm")
         # The method belongs to exactly one wheel, determined by the tag's
         # paradigm; updating both would double-credit methods present in both.
         if tag.paradigm == "vertex":
-            method_wheel = self.wheel_4a_vertex_method
-            method_level = "level_4a_vertex_method"
+            credit("method", self.wheel_4a_vertex_method, tag.method, "level_4a_vertex_method")
         else:
-            method_wheel = self.wheel_4b_route_method
-            method_level = "level_4b_route_method"
-        method_index = self._try_reverse_index(method_wheel, tag.method, method_level)
-        if method_index is not None:
-            method_wheel.update(method_index, reward)
-
-        solver_index = self._try_reverse_index(self.wheel_5_solver, tag.solver, "level_5_solver")
-        if solver_index is not None:
-            self.wheel_5_solver.update(solver_index, reward)
+            credit("method", self.wheel_4b_route_method, tag.method, "level_4b_route_method")
+        credit("solver", self.wheel_5_solver, tag.solver, "level_5_solver")
+        self._credit_trace.append(
+            {
+                "credited_iteration": tag.iteration,
+                "channel": "deferred",
+                "reward": float(reward),
+                "tag_iteration": tag.iteration,
+                "per_wheel": per_wheel,
+            }
+        )
 
     def update_final(self, selection: HAOSSelection, iteration: int) -> None:
         """Sync-path flush: immediate credit, then deferred + decay.
@@ -371,7 +423,9 @@ class HAOS:
 
         immediate_reward = self._immediate_rewards.pop(iteration, 0.0)
         if immediate_reward:
-            self._credit_selection(selection, immediate_reward)
+            self._credit_selection(
+                selection, immediate_reward, credited_iteration=iteration, channel="immediate"
+            )
         self.decay_on_schedule(iteration, selection)
 
     def compute_reward(

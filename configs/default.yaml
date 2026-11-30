@@ -106,8 +106,28 @@ haos_deferred_new_best: 7.0
 haos_deferred_improvement: 3.0
 haos_deferred_no_improvement: 0.0
 
+# ── Controller (HAOS v2 experiment interface) ────────────────────────
+controller_mode: haos        # haos | random | fixed (random/fixed credit a shadow HAOS)
+haos_rule: v1                # only v1 exists until the v2 rule is chosen
+# theta_fix for controller_mode: fixed
+fixed_k_rule: domain_quantile   # domain_quantile | customers_per_subcluster | routes_per_subcluster
+fixed_k_param: 0.5              # quantile in [0,1] | customers per subcluster | routes per subcluster
+fixed_k_snap: false             # snap k to the nearest arm of the instance's k domain
+fixed_lambda_demand: 0.4
+fixed_paradigm: route
+fixed_method: kmeans
+fixed_solver: filo2
+fixed_fallback_vertex_method: kmeans   # iteration 0 only, when the paradigm is route
+
+# ── Improvement stage (ablation arms) ────────────────────────────────
+improvement_stage: bg_ails   # bg_ails | standard_ails | blind_perturb
+standard_ails_initial_omega: null   # null: AILS-II default
+
 # ── Seed (all sub-seeds derived deterministically from this) ─────────
 seed: 42
+seed_scheme: legacy          # legacy | instance_hash (SHA-256 of instance id + seed)
+seed_include_arm: false      # instance_hash only: arm label enters the seed
+arm_label: ""
 
 # ── Output ───────────────────────────────────────────────────────────
 output_dir: "artifacts/runs"

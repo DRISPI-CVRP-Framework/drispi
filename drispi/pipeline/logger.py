@@ -323,6 +323,7 @@ class PipelineLogger:
         k_min: int | None = None,
         k_ext_bound: str | None = None,
         k_ladder_spacing_rejected: int | None = None,
+        extra_fields: dict[str, Any] | None = None,
     ) -> None:
         bks_display = f"{self._bks_cost:.2f}" if self._bks_cost is not None else "N/A"
         header_lines = [
@@ -367,6 +368,8 @@ class PipelineLogger:
                     json_event["k_ext_bound"] = k_ext_bound
                 if k_ladder_spacing_rejected is not None:
                     json_event["k_ladder_spacing_rejected"] = k_ladder_spacing_rejected
+                if extra_fields:
+                    json_event.update(extra_fields)
             self._emit(None, _TAG_INIT, line, json_event=json_event)
 
     def log_haos_roll(
@@ -377,6 +380,7 @@ class PipelineLogger:
         joint_prob: float,
         *,
         levels: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         p_short = _paradigm_short(selection.paradigm)
         method_short = _format_method_short(selection.method)
@@ -399,6 +403,8 @@ class PipelineLogger:
         }
         if levels is not None:
             json_event["levels"] = levels
+        if extra:
+            json_event.update(extra)
         self._emit(
             iteration,
             _TAG_HAOS,
@@ -406,6 +412,10 @@ class PipelineLogger:
             color_style=_ColorStyle.HAOS_ROLL,
             json_event=json_event,
         )
+
+    def log_haos_credit(self, event: dict[str, Any]) -> None:
+        """One credit application on the HAOS wheels (JSONL only)."""
+        self._emit_json({"type": "haos_credit", **event})
 
     def log_phase_done(
         self,

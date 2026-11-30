@@ -455,8 +455,13 @@ def run_standard_improvement(
     *,
     solver: Ails2Solver | None = None,
     seed: int,
+    initial_omega: float | None = None,
 ) -> list[Route]:
-    """Post-SP/SC style: AILS-II with ``-initialSolution`` only (no ``-initialOmega``)."""
+    """Post-SP/SC style: AILS-II with ``-initialSolution`` only (no ``-initialOmega``).
+
+    ``initial_omega`` is set only by the "HAOS without BG-AILS" arm, whose
+    replacement pass may start from a given omega (OQ-27).
+    """
     solv = solver or Ails2Solver()
     seqs, cost = _routes_to_sol_payload(solution, instance)
     with tempfile.TemporaryDirectory() as tmp:
@@ -467,7 +472,7 @@ def run_standard_improvement(
             instance,
             float(time_limit),
             init_sol,
-            initial_omega=None,
+            initial_omega=initial_omega,
             seed=seed,
         )
 

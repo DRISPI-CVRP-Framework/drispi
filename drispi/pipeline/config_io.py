@@ -83,7 +83,20 @@ _SECTION_FIELDS: dict[str, list[str]] = {
         "haos_deferred_improvement",
         "haos_deferred_no_improvement",
     ],
-    "seed": ["seed"],
+    "controller": [
+        "controller_mode",
+        "haos_rule",
+        "fixed_k_rule",
+        "fixed_k_param",
+        "fixed_k_snap",
+        "fixed_lambda_demand",
+        "fixed_paradigm",
+        "fixed_method",
+        "fixed_solver",
+        "fixed_fallback_vertex_method",
+    ],
+    "improvement": ["improvement_stage", "standard_ails_initial_omega"],
+    "seed": ["seed", "seed_scheme", "seed_include_arm", "arm_label"],
     "output": ["output_dir", "run_analysis"],
 }
 
@@ -98,6 +111,8 @@ _SECTION_COMMENTS: dict[str, str] = {
     "pool": "Route pool",
     "haos": "HAOS",
     "haos_rewards": "HAOS rewards",
+    "controller": "Controller mode and theta_fix (HAOS v2 experiment interface)",
+    "improvement": "Improvement stage (ablation arms)",
     "seed": "Seed (all sub-seeds derived deterministically from this)",
     "output": "Output",
 }

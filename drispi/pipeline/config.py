@@ -136,8 +136,42 @@ class DRISPIConfig:
     haos_deferred_improvement: float = 3.0
     haos_deferred_no_improvement: float = 0.0
 
+    # ── Controller (HAOS v2 experiment interface) ─────────────────────
+    # controller_mode: haos | random | fixed. Random and Fixed credit a shadow
+    # HAOS that never drives a draw (logged with shadow=true).
+    controller_mode: str = "haos"
+    # Credit rule of the HAOS controller. Only "v1" exists until the v2 rule
+    # is chosen (see paper/notes/haos_v2_spec.md, OQ-15 to OQ-20).
+    haos_rule: str = "v1"
+    # theta_fix, used by controller_mode=fixed. k is stated by a rule:
+    # domain_quantile | customers_per_subcluster | routes_per_subcluster.
+    fixed_k_rule: str = "domain_quantile"
+    fixed_k_param: float = 0.5
+    fixed_k_snap: bool = False
+    fixed_lambda_demand: float = 0.4
+    fixed_paradigm: str = "route"
+    fixed_method: str = "kmeans"
+    fixed_solver: str = "filo2"
+    # Vertex method used at iteration 0 when theta_fix has the route paradigm.
+    fixed_fallback_vertex_method: str = "kmeans"
+
+    # ── Improvement stage (ablation arms) ─────────────────────────────
+    # bg_ails: boundary-guided perturbation + AILS-II (deployed)
+    # standard_ails: AILS-II from the decompose-route solution, no perturbation
+    # blind_perturb: uniform-pair perturbation of the same chain length, no mask
+    improvement_stage: str = "bg_ails"
+    # Initial omega of the standard_ails pass. None: AILS-II default (OQ-27).
+    standard_ails_initial_omega: float | None = None
+
     # ── Seed ──────────────────────────────────────────────────────────
     seed: int = 42
+    # legacy: default_rng(seed). instance_hash: SHA-256 of instance id and
+    # seed index (C9), identical in every process.
+    seed_scheme: str = "legacy"
+    # Whether the arm label enters the instance_hash seed (OQ-21). False keeps
+    # common random numbers across arms.
+    seed_include_arm: bool = False
+    arm_label: str = ""
 
     # ── Output ────────────────────────────────────────────────────────
     output_dir: Path = field(default_factory=lambda: Path("artifacts/runs"))

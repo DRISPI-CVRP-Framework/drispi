@@ -7,10 +7,12 @@ This module is the single narrative entry point for how subsystems connect.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import random
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +26,8 @@ from drispi.core.instance import CVRPInstance
 from drispi.core.solution import Route as SolutionRoute
 from drispi.core.types import Route
 from drispi.haos.config import HAOSConfig, HAOSRewardConfig
+from drispi.haos.controller import CONTROLLER_MODES, build_controller, instance_n_K
+from drispi.haos.fixed import FixedSpec
 from drispi.haos.haos import HAOS, HAOSSelection
 from drispi.haos.k_domain import parse_n_kmin
 from drispi.haos.tag import HAOSTag
@@ -33,6 +37,7 @@ from drispi.improvement.bg_ails import (
     _route_cluster_ids,
     run_bg_ails_improve,
     run_bg_ails_perturb,
+    run_blind_perturb,
     run_standard_improvement,
 )
 from drispi.improvement.bg_ails_budget import (
@@ -56,6 +61,7 @@ from drispi.solvers.ails2 import Ails2Solver
 from drispi.sp.policy import should_run_sp_sc
 from drispi.sp.solver import run_sp_sc
 from drispi.utils.io import write_sol
+from drispi.utils.seeding import master_rng
 from drispi.utils.time import local_now
 
 _PHASE_SNAPSHOT_NAMES: dict[int, str] = {
@@ -81,6 +87,48 @@ def _seqs_to_solution_routes(instance: CVRPInstance, seqs: list[list[int]]) -> l
 def _solution_routes_to_seqs(routes: list[SolutionRoute]) -> list[list[int]]:
     """Flatten ``SolutionRoute`` objects back to customer ID lists for the pool / SP."""
     return [list(r.customers) for r in routes]
+
+
+IMPROVEMENT_STAGES = ("bg_ails", "standard_ails", "blind_perturb")
+
+_COMMIT_CACHE: list[str | None] = []
+
+
+def _git_commit() -> str | None:
+    """Commit hash of the code under test, ``None`` outside a git checkout."""
+    if not _COMMIT_CACHE:
+        try:
+            out = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=Path(__file__).resolve().parent,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout.strip()
+            _COMMIT_CACHE.append(out or None)
+        except (OSError, subprocess.SubprocessError):
+            _COMMIT_CACHE.append(None)
+    return _COMMIT_CACHE[0]
+
+
+def _partition_hash(partition: list[list[int]]) -> str:
+    """Order-free hash of a partition, for the repetition check of a Fixed arm."""
+    canon = sorted(sorted(int(c) for c in cluster) for cluster in partition)
+    return hashlib.sha256(json.dumps(canon).encode("utf-8")).hexdigest()[:16]
+
+
+def _finite(x: float | None) -> float | None:
+    if x is None or not math.isfinite(float(x)):
+        return None
+    return float(x)
+
+
+def _outcome_pp(ref: float | None, cand: float | None) -> float | None:
+    """Signed improvement of ``cand`` over ``ref`` in percentage points."""
+    if ref is None or cand is None or not math.isfinite(ref) or ref <= 0:
+        return None
+    return 100.0 * (ref - cand) / ref
 
 
 def _partition_to_cluster_assignments(partition: list[list[int]]) -> dict[int, int]:
@@ -167,6 +215,18 @@ class DRISPIPipeline:
             raise ValueError(f"Invalid bg_ails_mode: {config.bg_ails_mode!r}")
         self._bg_mode = bg_mode
 
+        ctrl_mode = (config.controller_mode or "haos").strip().lower()
+        if ctrl_mode not in CONTROLLER_MODES:
+            raise ValueError(f"Invalid controller_mode: {config.controller_mode!r}")
+        if (config.haos_rule or "v1").strip().lower() != "v1":
+            raise ValueError(
+                f"Invalid haos_rule: {config.haos_rule!r}; only 'v1' is implemented"
+            )
+        stage = (config.improvement_stage or "bg_ails").strip().lower()
+        if stage not in IMPROVEMENT_STAGES:
+            raise ValueError(f"Invalid improvement_stage: {config.improvement_stage!r}")
+        self._improvement_stage = stage
+
         self._cores: CoresConfig = resolve_cores(
             cores_total=config.cores_total,
             cores_dri=config.cores_dri,
@@ -191,7 +251,13 @@ class DRISPIPipeline:
         else:
             log_current_affinity("pipeline-main")
 
-        rng = np.random.default_rng(config.seed)
+        rng, self._master_seed = master_rng(
+            config.seed_scheme,
+            config.seed,
+            instance_id=self._instance_id,
+            arm=config.arm_label or None,
+            include_arm=config.seed_include_arm,
+        )
         self._solver_seed = int(rng.integers(0, 2**31))
         self._haos_seed = int(rng.integers(0, 2**31))
         self._bg_seed = int(rng.integers(0, 2**31))
@@ -199,6 +265,24 @@ class DRISPIPipeline:
 
         self._haos_config = _build_haos_config(config)
         self._haos = HAOS(self._haos_config, instance, rng=self._rng)
+        self._controller = build_controller(
+            ctrl_mode,
+            self._haos,
+            instance,
+            FixedSpec(
+                k_rule=config.fixed_k_rule,
+                k_param=config.fixed_k_param,
+                k_snap=config.fixed_k_snap,
+                lambda_demand=config.fixed_lambda_demand,
+                paradigm=config.fixed_paradigm,
+                method=config.fixed_method,
+                solver=config.fixed_solver,
+                fallback_vertex_method=config.fixed_fallback_vertex_method,
+            ),
+        )
+        # Reward context of credits that have not been logged yet, keyed by
+        # (channel, iteration). Read by _emit_haos_credits.
+        self._credit_ctx: dict[tuple[str, int], list[dict]] = {}
         self._pool = RoutePool()
         self._manager = RoutePoolManager(
             max_pool_size=config.max_pool_size,
@@ -229,6 +313,30 @@ class DRISPIPipeline:
         self._snapshot_writer = SnapshotWriter(self.run_dir)
         parsed = parse_n_kmin(instance.name)
         resolution = self._haos.k_resolution
+        n_inst, K_inst = instance_n_K(instance)
+        init_extra = {
+            "instance_id": self._instance_id,
+            "seed_index": int(config.seed),
+            "arm_label": config.arm_label or None,
+            "controller_mode": ctrl_mode,
+            "improvement_stage": stage,
+            "seed_scheme": config.seed_scheme,
+            "master_seed": self._master_seed,
+            "run_seed": self._master_seed if config.seed_scheme == "instance_hash" else None,
+            "sub_seeds": {
+                "solver": self._solver_seed,
+                "haos": self._haos_seed,
+                "bg": self._bg_seed,
+            },
+            "n": n_inst,
+            "K": K_inst,
+            "theta_fix": (
+                self._controller.resolution.to_dict()
+                if hasattr(self._controller, "resolution")
+                else None
+            ),
+            "git_commit": _git_commit(),
+        }
         if parsed is not None:
             self._logger.log_init(
                 config,
@@ -238,12 +346,14 @@ class DRISPIPipeline:
                 k_min=parsed[1],
                 k_ext_bound=resolution.k_ext_bound,
                 k_ladder_spacing_rejected=resolution.spacing_rejected,
+                extra_fields=init_extra,
             )
         else:
             self._logger.log_init(
                 config,
                 instance,
                 k_domain=resolution.domain,
+                extra_fields=init_extra,
             )
 
         self._spsc_adopted = 0
@@ -377,36 +487,35 @@ class DRISPIPipeline:
                     bg_result, apply_iteration=iteration, drain_point="iteration_start"
                 )
 
-        selection = self._haos.select(iteration, self._rng)
-        k_requested = selection.k
         best_routes = self._best_solution
-        selection = self._haos.coerce_vertex_when_no_routes(
-            selection,
-            best_solution_available=best_routes is not None and len(best_routes) > 0,
-            rng=self._rng,
+        record = self._controller.draw(
+            iteration,
+            self._rng,
+            best_routes=best_routes,
+            incumbent_cost=self._best_cost,
         )
-        if selection.paradigm == "route" and best_routes is not None:
-            clipped = self._haos.cap_k_for_route_clustering(selection, len(best_routes))
-            if clipped.k != selection.k:
-                self._logger._emit_json(  # noqa: SLF001
-                    {
-                        "type": "k_clipped_to_routes",
-                        "iteration": iteration,
-                        "k_rolled": selection.k,
-                        "k_used": clipped.k,
-                        "n_routes": len(best_routes),
-                    }
-                )
-            selection = clipped
+        selection = record.selection
+        k_requested = record.k_rolled
+        if record.clipped and best_routes is not None:
+            self._logger._emit_json(  # noqa: SLF001
+                {
+                    "type": "k_clipped_to_routes",
+                    "iteration": iteration,
+                    "k_rolled": record.k_rolled,
+                    "k_used": selection.k,
+                    "n_routes": len(best_routes),
+                }
+            )
         is_spsc = self._should_run_sync_spsc(iteration)
         total_phases = 5 if is_spsc else 3
-        joint_prob = self._haos.joint_probability(selection)
+        joint_prob = record.joint_prob
         self._logger.log_haos_roll(
             iteration,
             selection,
             is_spsc,
             joint_prob,
             levels=None,
+            extra=record.to_log_dict(),
         )
         # RNG pin: the offset is drawn in the same stream position in both
         # bg_ails modes, so sync and async stay stream-order identical up to
@@ -422,7 +531,7 @@ class DRISPIPipeline:
                 selection.lambda_demand,
                 angular_offset,
             )
-            if self._bg_mode == "sync"
+            if self._bg_mode == "sync" and self._improvement_stage == "bg_ails"
             else None
         )
 
@@ -461,6 +570,7 @@ class DRISPIPipeline:
                 "lambda_demand": selection.lambda_demand,
                 "paradigm": selection.paradigm,
                 "method": selection.method,
+                "partition_hash": _partition_hash(partition),
             },
         )
 
@@ -594,6 +704,8 @@ class DRISPIPipeline:
                     unique_first_routes=self._config.bg_ails_unique_first_routes,
                     boundary_mask_first_ls=self._config.bg_ails_boundary_mask_first_ls,
                     op_tag=op_tag,
+                    stage=self._improvement_stage,
+                    standard_initial_omega=self._config.standard_ails_initial_omega,
                 )
                 self._bg_launched += 1
                 self._bg_inflight_iteration = iteration
@@ -652,20 +764,32 @@ class DRISPIPipeline:
                 n_chains=None,
                 n_chains_mode=self._config.bg_ails_n_chains_mode,  # type: ignore[arg-type]
             )
-            assert dissim is not None
-            perturbed_sol, perturbed_indices, ranks_hat = run_bg_ails_perturb(
-                self._instance,
-                combined_sol,
-                dissim,
-                partition,
-                boundary_threshold=self._config.bg_ails_boundary_threshold,
-                small_cluster_cap=self._config.bg_ails_small_cluster_cap,
-                small_cluster_alpha=self._config.bg_ails_small_cluster_alpha,
-                seed=bg_seed,
-                pair_selection=self._config.bg_ails_pair_selection,
-                n_chains_mode=self._config.bg_ails_n_chains_mode,
-                unique_first_routes=self._config.bg_ails_unique_first_routes,
-            )
+            ranks_hat = None
+            if self._improvement_stage == "bg_ails":
+                assert dissim is not None
+                perturbed_sol, perturbed_indices, ranks_hat = run_bg_ails_perturb(
+                    self._instance,
+                    combined_sol,
+                    dissim,
+                    partition,
+                    boundary_threshold=self._config.bg_ails_boundary_threshold,
+                    small_cluster_cap=self._config.bg_ails_small_cluster_cap,
+                    small_cluster_alpha=self._config.bg_ails_small_cluster_alpha,
+                    seed=bg_seed,
+                    pair_selection=self._config.bg_ails_pair_selection,
+                    n_chains_mode=self._config.bg_ails_n_chains_mode,
+                    unique_first_routes=self._config.bg_ails_unique_first_routes,
+                )
+            elif self._improvement_stage == "blind_perturb":
+                perturbed_sol, perturbed_indices, _trace = run_blind_perturb(
+                    self._instance,
+                    combined_sol,
+                    partition,
+                    seed=bg_seed,
+                    n_chains_mode=self._config.bg_ails_n_chains_mode,  # type: ignore[arg-type]
+                )
+            else:  # standard_ails: no perturbation
+                perturbed_sol, perturbed_indices = combined_sol, []
             self._write_phase_snapshot(
                 iteration,
                 3,
@@ -679,18 +803,28 @@ class DRISPIPipeline:
             )
 
             t0 = time.perf_counter()
-            bg_solution = run_bg_ails_improve(
-                self._instance,
-                perturbed_sol,
-                partition,
-                self._config.bg_ails_initial_omega,
-                time_limit=bg_ails_budget,
-                seed=bg_seed,
-                solver=self._ails2_solver(),
-                ranks_hat=ranks_hat,
-                boundary_threshold=self._config.bg_ails_boundary_threshold,
-                boundary_mask_first_ls=self._config.bg_ails_boundary_mask_first_ls,
-            )
+            if self._improvement_stage == "standard_ails":
+                bg_solution = run_standard_improvement(
+                    self._instance,
+                    perturbed_sol,
+                    time_limit=bg_ails_budget,
+                    solver=self._ails2_solver(),
+                    seed=bg_seed,
+                    initial_omega=self._config.standard_ails_initial_omega,
+                )
+            else:
+                bg_solution = run_bg_ails_improve(
+                    self._instance,
+                    perturbed_sol,
+                    partition,
+                    self._config.bg_ails_initial_omega,
+                    time_limit=bg_ails_budget,
+                    seed=bg_seed,
+                    solver=self._ails2_solver(),
+                    ranks_hat=ranks_hat,
+                    boundary_threshold=self._config.bg_ails_boundary_threshold,
+                    boundary_mask_first_ls=self._config.bg_ails_boundary_mask_first_ls,
+                )
             bg_elapsed = time.perf_counter() - t0
             pert_seqs = _solution_routes_to_seqs(perturbed_sol)
             bg_seqs = _solution_routes_to_seqs(bg_solution)
@@ -737,6 +871,16 @@ class DRISPIPipeline:
                 is_deferred=False,
             )
             self._haos.update_immediate(selection, iteration, imm)
+            rec = self._controller.records.get(iteration)
+            self._credit_ctx.setdefault(("dr", iteration), []).append(
+                {
+                    "stage": "bg",
+                    "candidate_cost": bg_cost,
+                    "ref_cost": _finite(rec.ref_cost) if rec is not None else None,
+                    "last_cost": _finite(self._last_cost),
+                    "reward": imm,
+                }
+            )
 
             self._apply_candidate_solution(
                 bg_seqs,
@@ -872,6 +1016,7 @@ class DRISPIPipeline:
             )
             contributing = self._contributing_tags_from_sp_routes(sp_result)
             self._haos.update_deferred(contributing, iteration, deferred)
+            self._note_deferred(iteration, sp_result, final_cost, deferred)
 
             self._apply_candidate_solution(
                 final_seqs,
@@ -901,12 +1046,14 @@ class DRISPIPipeline:
             self._haos.decay_on_schedule(iteration, selection)
         else:
             self._haos.update_final(selection, iteration)
+        self._emit_haos_credits(iteration)
         self._logger.log_haos_roll(
             iteration,
             selection,
             is_spsc,
             joint_prob,
             levels=self._haos.state_dict(),
+            extra=self._roll_post_extra(),
         )
 
         rejected, replaced = self._pool.get_iter_counters()
@@ -996,6 +1143,7 @@ class DRISPIPipeline:
 
         reason = result.reason
         adopted = False
+        deferred_summary = None
         if result.final_routes and result.final_cost is not None:
             final_routes = result.final_routes
             # Deferred HAOS from pre-AILS SP routes
@@ -1010,6 +1158,9 @@ class DRISPIPipeline:
             if sp_routes:
                 contributing = self._contributing_tags_from_sp_routes(sp_routes)
                 self._haos.update_deferred(contributing, iteration, deferred)
+                deferred_summary = self._note_deferred(
+                    iteration, sp_routes, float(result.final_cost), deferred
+                )
             placeholder = (
                 self._selection_from_sp_routes(sp_routes, log_iter)
                 if sp_routes
@@ -1057,6 +1208,7 @@ class DRISPIPipeline:
                 "drain_latency_s": drain_latency,
                 "metrics": result.metrics,
                 "used_sp": result.used_sp,
+                **(deferred_summary or {}),
             }
         )
 
@@ -1112,6 +1264,17 @@ class DRISPIPipeline:
                 is_deferred=False,
             )
             credited_iteration = self._haos.apply_pending_immediate(launch_iter, imm)
+            rec = self._controller.records.get(launch_iter)
+            self._credit_ctx.setdefault(("bg", launch_iter), []).append(
+                {
+                    "stage": "bg",
+                    "candidate_cost": bg_cost,
+                    "ref_cost": _finite(rec.ref_cost) if rec is not None else None,
+                    "last_cost": _finite(self._last_cost),
+                    "reward": imm,
+                }
+            )
+            self._emit_haos_credits(apply_iteration)
             adopted = self._apply_candidate_solution(
                 result.bg_seqs,
                 iteration=launch_iter,
@@ -1318,6 +1481,7 @@ class DRISPIPipeline:
         )
         self._haos.update_immediate(selection, iteration, imm)
         self._haos.update_final(selection, iteration)
+        self._emit_haos_credits(iteration)
         self._no_improve_count += 1
         self._logger.log_haos_roll(
             iteration,
@@ -1325,6 +1489,7 @@ class DRISPIPipeline:
             is_spsc,
             joint_prob,
             levels=self._haos.state_dict(),
+            extra=self._roll_post_extra(),
         )
         rejected, replaced = self._pool.get_iter_counters()
         self._pool.reset_iter_counters()
@@ -1366,6 +1531,116 @@ class DRISPIPipeline:
                 self._instance,
             )
 
+    def _deferred_summary(self, sp_routes: list[Route], event_reward: float) -> dict:
+        """Per-tag breakdown of the SC/SP-selected routes (pool state at apply time)."""
+        n_untagged = 0
+        n_improvement = 0
+        by_tag: dict[HAOSTag, list[int]] = {}
+        for r in sp_routes:
+            tag = self._pool.get_haos_tag(r)
+            if tag is None:
+                n_untagged += 1
+            elif tag.is_improvement_route:
+                n_improvement += 1
+            else:
+                by_tag.setdefault(tag, []).append(len(r))
+        tagged_pool = [e for e in self._pool.routes() if e.haos_tag is not None]
+        pool_total = len(tagged_pool)
+        pool_counts: dict[HAOSTag, int] = {}
+        for e in tagged_pool:
+            pool_counts[e.haos_tag] = pool_counts.get(e.haos_tag, 0) + 1  # type: ignore[index]
+        tags = [
+            {
+                "tag_iteration": t.iteration,
+                "k": t.k,
+                "lambda": t.lambda_demand,
+                "paradigm": t.paradigm,
+                "method": t.method,
+                "solver": t.solver,
+                "n_routes": len(sizes),
+                "n_customers": sum(sizes),
+                "pool_share": (pool_counts.get(t, 0) / pool_total) if pool_total else None,
+            }
+            for t, sizes in sorted(by_tag.items(), key=lambda kv: kv[0].iteration)
+        ]
+        return {
+            "event_reward": float(event_reward),
+            "n_selected_routes": len(sp_routes),
+            "n_untagged": n_untagged,
+            "n_improvement_routes": n_improvement,
+            "deferred_tags": tags,
+        }
+
+    def _note_deferred(
+        self,
+        apply_iteration: int,
+        sp_routes: list[Route],
+        final_cost: float,
+        reward: float,
+    ) -> dict:
+        summary = self._deferred_summary(sp_routes, reward)
+        self._credit_ctx[("deferred", apply_iteration)] = [
+            {
+                "stage": "deferred",
+                "candidate_cost": _finite(final_cost),
+                "ref_cost": _finite(self._best_cost),
+                "last_cost": _finite(self._last_cost),
+                "reward": reward,
+                **summary,
+            }
+        ]
+        return summary
+
+    def _roll_post_extra(self) -> dict:
+        return {
+            "mode": self._controller.mode,
+            "controller_state": {"rule": "v1", "shadow": self._controller.shadow},
+        }
+
+    def _emit_haos_credits(self, apply_iteration: int) -> None:
+        """Log every wheel credit recorded since the last call as ``haos_credit``."""
+        events = self._haos.drain_credit_events()
+        if not events:
+            return
+        shadow = self._controller.shadow
+        for ev in events:
+            ci = ev["credited_iteration"]
+            channel = ev["channel"]
+            if channel == "deferred":
+                key = ("deferred", apply_iteration)
+            elif channel == "bg":
+                key = ("bg", ci)
+            else:  # "dr" (async) and "immediate" (sync, DR plus BG)
+                key = ("dr", ci)
+            parts = self._credit_ctx.get(key, [])
+            rec = self._controller.records.get(ev.get("tag_iteration", ci))
+            for w in ev["per_wheel"]:
+                w["p_draw"] = rec.draw_probs.get(w["wheel"]) if rec is not None else None
+            cand = ref = pp = None
+            if len(parts) == 1:
+                cand = parts[0]["candidate_cost"]
+                ref = parts[0]["ref_cost"]
+                pp = _outcome_pp(ref, cand)
+            self._logger.log_haos_credit(
+                {
+                    "credited_iteration": ci,
+                    "apply_iteration": apply_iteration,
+                    "channel": channel,
+                    "tag_iteration": ev.get("tag_iteration"),
+                    "candidate_cost": cand,
+                    "ref_cost": ref,
+                    "outcome_pp": pp,
+                    "reward": ev["reward"],
+                    "baseline": None,
+                    "share": None,
+                    "shadow": shadow,
+                    "parts": parts,
+                    "per_wheel": ev["per_wheel"],
+                }
+            )
+            if channel in ("dr", "immediate", "bg"):
+                self._credit_ctx.pop(key, None)
+
     def _contributing_tags_from_sp_routes(self, sp_routes: list[Route]) -> list[HAOSTag]:
         tags: list[HAOSTag] = []
         for r in sp_routes:
@@ -1398,6 +1673,16 @@ class DRISPIPipeline:
             is_deferred=False,
         )
         self._haos.update_immediate(selection, iteration, imm)
+        self._controller.set_ref_cost(iteration, incumbent_cost)
+        self._credit_ctx.setdefault(("dr", iteration), []).append(
+            {
+                "stage": "dr",
+                "candidate_cost": dr_cost,
+                "ref_cost": _finite(incumbent_cost),
+                "last_cost": _finite(self._last_cost),
+                "reward": imm,
+            }
+        )
         adopted = self._apply_candidate_solution(
             combined_seqs,
             iteration=iteration,

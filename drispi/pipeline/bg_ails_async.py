@@ -30,7 +30,12 @@ from drispi.clustering.dissimilarity import compute_dissimilarity_matrix
 from drispi.core.instance import CVRPInstance
 from drispi.core.solution import Route as SolutionRoute
 from drispi.haos.tag import HAOSTag
-from drispi.improvement.bg_ails import run_bg_ails_improve, run_bg_ails_perturb
+from drispi.improvement.bg_ails import (
+    run_bg_ails_improve,
+    run_bg_ails_perturb,
+    run_blind_perturb,
+    run_standard_improvement,
+)
 from drispi.pipeline.cores import affinity_logging_enabled, set_affinity
 from drispi.solvers.ails2 import Ails2Solver
 
@@ -67,6 +72,10 @@ class BgAilsJob:
     boundary_mask_first_ls: bool
     op_tag: HAOSTag
     enqueue_ts: float
+    # Improvement stage: bg_ails | standard_ails | blind_perturb.
+    stage: str = "bg_ails"
+    # Initial omega of the standard_ails pass (None: AILS-II default).
+    standard_initial_omega: float | None = None
 
 
 @dataclass
@@ -102,40 +111,65 @@ def _process_job(job: BgAilsJob, *, instance: CVRPInstance, xmx: str) -> BgAilsR
     ]
     cost_before = float(sum(r.cost for r in combined_sol))
 
-    dissim = compute_dissimilarity_matrix(
-        instance, job.lambda_demand, job.angular_offset
-    )
-    perturbed_sol, perturbed_indices, ranks_hat = run_bg_ails_perturb(
-        instance,
-        combined_sol,
-        dissim,
-        job.partition,
-        boundary_threshold=job.boundary_threshold,
-        small_cluster_cap=job.small_cluster_cap,
-        small_cluster_alpha=job.small_cluster_alpha,
-        seed=job.seed,
-        pair_selection=job.pair_selection,  # type: ignore[arg-type]
-        n_chains_mode=job.n_chains_mode,  # type: ignore[arg-type]
-        unique_first_routes=job.unique_first_routes,
-    )
-    # Free the O(n^2) matrix before the JVM starts so numpy and -Xmx peaks
-    # never overlap inside this process.
-    del dissim
+    solver = Ails2Solver(active_processor_count=1, xmx=xmx)
+    ranks_hat = None
+    if job.stage == "bg_ails":
+        dissim = compute_dissimilarity_matrix(
+            instance, job.lambda_demand, job.angular_offset
+        )
+        perturbed_sol, perturbed_indices, ranks_hat = run_bg_ails_perturb(
+            instance,
+            combined_sol,
+            dissim,
+            job.partition,
+            boundary_threshold=job.boundary_threshold,
+            small_cluster_cap=job.small_cluster_cap,
+            small_cluster_alpha=job.small_cluster_alpha,
+            seed=job.seed,
+            pair_selection=job.pair_selection,  # type: ignore[arg-type]
+            n_chains_mode=job.n_chains_mode,  # type: ignore[arg-type]
+            unique_first_routes=job.unique_first_routes,
+        )
+        # Free the O(n^2) matrix before the JVM starts so numpy and -Xmx peaks
+        # never overlap inside this process.
+        del dissim
+    elif job.stage == "blind_perturb":
+        perturbed_sol, perturbed_indices, _trace = run_blind_perturb(
+            instance,
+            combined_sol,
+            job.partition,
+            seed=job.seed,
+            n_chains_mode=job.n_chains_mode,  # type: ignore[arg-type]
+        )
+    elif job.stage == "standard_ails":
+        perturbed_sol, perturbed_indices = combined_sol, []
+    else:
+        raise ValueError(f"Invalid improvement stage: {job.stage!r}")
     perturb_wall_s = time.perf_counter() - t0
 
     t1 = time.perf_counter()
-    bg_solution = run_bg_ails_improve(
-        instance,
-        perturbed_sol,
-        job.partition,
-        job.initial_omega,
-        time_limit=job.time_limit,
-        seed=job.seed,
-        solver=Ails2Solver(active_processor_count=1, xmx=xmx),
-        ranks_hat=ranks_hat,
-        boundary_threshold=job.boundary_threshold,
-        boundary_mask_first_ls=job.boundary_mask_first_ls,
-    )
+    if job.stage == "standard_ails":
+        bg_solution = run_standard_improvement(
+            instance,
+            perturbed_sol,
+            time_limit=job.time_limit,
+            solver=solver,
+            seed=job.seed,
+            initial_omega=job.standard_initial_omega,
+        )
+    else:
+        bg_solution = run_bg_ails_improve(
+            instance,
+            perturbed_sol,
+            job.partition,
+            job.initial_omega,
+            time_limit=job.time_limit,
+            seed=job.seed,
+            solver=solver,
+            ranks_hat=ranks_hat,
+            boundary_threshold=job.boundary_threshold,
+            boundary_mask_first_ls=job.boundary_mask_first_ls,
+        )
     improve_wall_s = time.perf_counter() - t1
 
     bg_seqs = [list(r.customers) for r in bg_solution]
@@ -305,6 +339,8 @@ class AsyncBgAilsController:
         op_tag: HAOSTag,
         unique_first_routes: bool = True,
         boundary_mask_first_ls: bool = True,
+        stage: str = "bg_ails",
+        standard_initial_omega: float | None = None,
     ) -> int:
         """Enqueue one job (deep-copied payload). Raises when a job is in flight."""
         if not self._started or self._job_queue is None:
@@ -332,6 +368,10 @@ class AsyncBgAilsController:
             boundary_mask_first_ls=bool(boundary_mask_first_ls),
             op_tag=op_tag,
             enqueue_ts=time.time(),
+            stage=str(stage),
+            standard_initial_omega=(
+                None if standard_initial_omega is None else float(standard_initial_omega)
+            ),
         )
         self._next_job_id += 1
         self._job_queue.put(job)
